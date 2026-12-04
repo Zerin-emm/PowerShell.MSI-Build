@@ -26,8 +26,6 @@ env:
   UPSTREAM_REPO: PowerShell/PowerShell
   # 提供 assets/wix/Product.wxs 的锚点 tag（7.7.0 起上游已删除，必须固定在这里）。详见 UPSTREAM.md。
   WIX_SOURCE_TAG: v7.6.10
-  WIX_VERSION: '3.14.1'
-  ASSET_NAME: PowerShell-win-x64.msi
   TZ: Asia/Shanghai
 
 jobs:
@@ -73,47 +71,65 @@ jobs:
           fi
 
   build:
-    name: Build Windows MSI
+    name: Build MSI (${{ matrix.arch }})
     needs: resolve
     if: needs.resolve.outputs.exists == 'false'
     runs-on: windows-latest
+    strategy:
+      # 一个架构失败不影响另外两个，也便于看出是哪个架构的问题
+      fail-fast: false
+      matrix:
+        arch: [x64, x86, arm64]
     env:
       PFX_BASE64: ${{ secrets.PFX_BASE64 }}
       PFX_PASSWORD: ${{ secrets.PFX_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
-      # 先拿载荷再派生身份：PackageCode 按载荷内容哈希派生（载荷变了它就该变），
-      # ProductCode 按 (版本, 架构) 派生（产品身份跨重建稳定）。
       - name: 下载并校验官方 zip
         id: zip
         shell: pwsh
         run: |
           $ver = '${{ needs.resolve.outputs.version }}'
+          $arch = '${{ matrix.arch }}'
           $rel = "https://github.com/${{ env.UPSTREAM_REPO }}/releases/download/v$ver"
           New-Item -ItemType Directory download -Force | Out-Null
-          $zip = "download/PowerShell-$ver-win-x64.zip"
-          curl.exe -L --fail --retry 3 --retry-delay 5 -o $zip "$rel/PowerShell-$ver-win-x64.zip"
-          if ($LASTEXITCODE -ne 0) { throw "下载官方 zip 失败（curl $LASTEXITCODE）" }
+          $zip = "download/PowerShell-$ver-win-$arch.zip"
+          $code = & curl.exe -sL -o $zip -w '%{http_code}' --retry 2 --retry-delay 5 `
+            "$rel/PowerShell-$ver-win-$arch.zip"
+          if ($code -ne '200') {
+            # 少数版本上游不发某个架构（历史上 7.6.0 就没有 x86 msi），缺包就跳过该架构而不是让整轮失败
+            if ($code -eq '404') {
+              Write-Host "上游 $ver 没有 win-$arch 包（HTTP 404），跳过该架构"
+              "skip=true" >> $env:GITHUB_OUTPUT
+              exit 0
+            }
+            throw "下载官方 zip 失败（HTTP $code）"
+          }
           Invoke-WebRequest -Uri "$rel/hashes.sha256" -OutFile download/hashes.sha256 -UseBasicParsing
-          $want = (Select-String download/hashes.sha256 -Pattern "PowerShell-$ver-win-x64\.zip").Line.Split()[0]
+          $want = (Select-String download/hashes.sha256 -Pattern "PowerShell-$ver-win-$arch\.zip").Line.Split()[0]
           $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           if ($want -ne $got) { throw "sha256 校验失败：期望 $want，实际 $got" }
           Write-Host "sha256 通过：$got"
           "path=$zip" >> $env:GITHUB_OUTPUT
           "sha=$got" >> $env:GITHUB_OUTPUT
+          "skip=false" >> $env:GITHUB_OUTPUT
 
+      # 先拿载荷再派生身份：PackageCode 按载荷内容哈希派生（载荷变了它就该变），
+      # ProductCode 按 (版本, 架构) 派生（产品身份跨重建稳定）。
       - name: 取回官方 WiX 源并派生确定性 ProductCode / PackageCode
+        if: steps.zip.outputs.skip != 'true'
         shell: pwsh
         run: |
           ./scripts/prepare-wix.ps1 `
             -WixSourceTag '${{ env.WIX_SOURCE_TAG }}' `
             -Version '${{ needs.resolve.outputs.version }}' `
-            -Arch x64 `
+            -Arch '${{ matrix.arch }}' `
             -PayloadSha256 '${{ steps.zip.outputs.sha }}' `
             -OutDir wix-src
 
-      - name: 安装 WiX ${{ env.WIX_VERSION }}
+      - name: 安装 WiX 3.14.1
+        if: steps.zip.outputs.skip != 'true'
         id: wix
         shell: pwsh
         run: |
@@ -125,44 +141,48 @@ jobs:
           & "$dest\candle.exe" -? | Select-Object -First 2
           "wix=$dest" >> $env:GITHUB_OUTPUT
 
-      - name: 生成 MSI
+      - name: 生成 MSI（${{ matrix.arch }}）
+        if: steps.zip.outputs.skip != 'true'
         shell: pwsh
         run: |
           ./scripts/build-msi.ps1 `
             -Version '${{ needs.resolve.outputs.version }}' `
-            -Arch x64 `
+            -Arch '${{ matrix.arch }}' `
             -ZipPath '${{ steps.zip.outputs.path }}' `
             -AssetsRoot wix-src `
             -WixBin '${{ steps.wix.outputs.wix }}' `
             -OutDir out `
-            -MsiFileName '${{ env.ASSET_NAME }}' `
+            -MsiFileName 'PowerShell-win-${{ matrix.arch }}.msi' `
             -ExpectedProductCode $env:PRODUCT_CODE
 
       - name: 签名（配置了 secrets 才执行）
-        if: env.PFX_BASE64 != ''
+        if: steps.zip.outputs.skip != 'true' && env.PFX_BASE64 != ''
         shell: pwsh
         run: |
           $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
+          $msi = "out/PowerShell-win-${{ matrix.arch }}.msi"
           & signtool.exe sign /f $pfx /p $env:PFX_PASSWORD /fd sha256 `
-            /tr http://timestamp.digicert.com /td sha256 "out/${{ env.ASSET_NAME }}"
+            /tr http://timestamp.digicert.com /td sha256 $msi
           if ($LASTEXITCODE -ne 0) { throw "签名失败（signtool $LASTEXITCODE）" }
-          & signtool.exe verify /pa "out/${{ env.ASSET_NAME }}"
+          & signtool.exe verify /pa $msi
 
       - name: 生成校验文件
+        if: steps.zip.outputs.skip != 'true'
         shell: pwsh
         run: |
-          $name = '${{ env.ASSET_NAME }}'
+          $name = "PowerShell-win-${{ matrix.arch }}.msi"
           $hash = (Get-FileHash "out/$name" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name" | Set-Content -LiteralPath "out/$name.sha256" -Encoding ascii
           Get-Content "out/$name.sha256"
 
       - uses: actions/upload-artifact@v4
+        if: steps.zip.outputs.skip != 'true'
         with:
-          name: powershell-msi
+          name: powershell-msi-${{ matrix.arch }}
           path: |
-            out/${{ env.ASSET_NAME }}
-            out/${{ env.ASSET_NAME }}.sha256
+            out/PowerShell-win-${{ matrix.arch }}.msi
+            out/PowerShell-win-${{ matrix.arch }}.msi.sha256
           if-no-files-found: error
 
   publish:
@@ -173,24 +193,28 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: powershell-msi
+          # 三个架构的 artifact 合并到同一个目录
+          pattern: powershell-msi-*
+          merge-multiple: true
           path: out
 
       - name: 确认产物存在
         run: |
           set -euo pipefail
           ls -l out
-          test -f "out/${{ env.ASSET_NAME }}" || { echo '缺少 MSI' >&2; exit 1; }
+          count=$(ls out/PowerShell-win-*.msi 2>/dev/null | wc -l)
+          echo "MSI 数量：${count}"
+          test "${count}" -ge 1 || { echo '一个 MSI 都没有' >&2; exit 1; }
 
       # 正文留空：这个仓库只用来发 MSI。版本信息在 tag 与 release 标题里。
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ needs.resolve.outputs.version }}
-          name: PowerShell ${{ needs.resolve.outputs.version }} (x64 MSI)
+          name: 'PowerShell ${{ needs.resolve.outputs.version }} (MSI: x64 / x86 / arm64)'
           body: ''
           draft: false
           prerelease: false
           fail_on_unmatched_files: true
           files: |
-            out/${{ env.ASSET_NAME }}
-            out/${{ env.ASSET_NAME }}.sha256
+            out/PowerShell-win-*.msi
+            out/PowerShell-win-*.msi.sha256

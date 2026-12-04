@@ -12,7 +12,8 @@
 | WiX 源锚点 | `WIX_SOURCE_TAG = v7.6.10`（最后一个带 `assets/wix/Product.wxs` 的版本） |
 | 跟踪的 tag 形态 | `vX.Y.Z`，且 `prerelease == false`；`-preview.N` / `-rc.N` 一律跳过 |
 | 本仓库 release tag | `v<version>`（与上游同名） |
-| 官方 UpgradeCode（x64 正式版） | `{31ab5147-9a97-4452-8443-d9709f0516e1}` |
+| 构建架构 | `x64` `x86` `arm64`（矩阵并行；上游缺某个架构的 zip 时该架构自行跳过） |
+| 官方 UpgradeCode | 按架构三套，见下方「各架构 UpgradeCode」 |
 
 ## 官方 MSI 构建链（`New-MSIPackage`，v7.6.10 的 `tools/packaging/packaging.psm1`）
 
@@ -42,6 +43,28 @@ light -sval -sice:ICE61 -sice:ICE40 -sice:ICE57 -out <name>.msi -pdbout <name>.w
 | `CNDL1091 Package/@Id attribute has been set` | 我们显式指定 PackageCode（载荷哈希派生），官方用 `Id="*"` 才不报。留着是有意的 |
 | `CNDL1077 WixShellExecTarget` | 官方模板原文，7.6.10 的 MSI 同样存在 |
 | `CNDL1138 RegistryKey/@Action deprecated` | 同上，官方模板未更新 |
+
+## 各架构 UpgradeCode（以及 ARM64 的大小写坑）
+
+`Product.wxs` 按 `sys.BUILDARCH` 分成三支，每支一组 UpgradeCode：
+
+| 架构 | 正式版 | 预览版 |
+|---|---|---|
+| `x64` | `31ab5147-9a97-4452-8443-d9709f0516e1` | `39243d76-adaf-42b1-94fb-16ecf83237c8` |
+| `ARM64` | `75c68ab2-09d8-46b8-b697-d829bdd4c94f` | `f064cf16-97b7-4550-b392-ce0f4a6823a3` |
+| 其余（x86） | `1d00683b-0f84-4db8-a64f-2f98ad42fe06` | `86abcfbd-1ccc-4a88-b8b2-0facfde29094` |
+
+**坑**：模板里写的是 `<?elseif $(sys.BUILDARCH) = "ARM64"?>`（大写），那是给官方那套
+`Arm Support WiX Toolset` 用的（官方 `Get-WixPath` 对 arm64 会去找 `Arm Support WiX Toolset *`）。
+我们固定用官方仓库发布的 WiX **3.14.1**，它对 `-arch arm64` 给出的 `$(sys.BUILDARCH)` 是**小写 `arm64`**，
+字符串比较区分大小写 → 直接掉进 x86 分支，产出 `PowerShell 7-arm64` 但 UpgradeCode 变成 x86 的那个
+（实测：`{1D00683B-…}`）。`scripts/prepare-wix.ps1` 因此把该分支改写成
+
+```
+<?elseif $(sys.BUILDARCH) = "ARM64" or $(sys.BUILDARCH) = "arm64"?>
+```
+
+并断言原文只出现 1 次。MSI 的 `Template` 摘要属性不受影响（3.14.1 本身就产出 `Arm64;1033`）。
 
 ## 身份派生（`scripts/prepare-wix.ps1`）
 
@@ -102,6 +125,7 @@ light -sval -sice:ICE61 -sice:ICE40 -sice:ICE57 -out <name>.msi -pdbout <name>.w
 3. **`Id="*"` 不是 2 处** → 模板新增/删除了 `Product`/`Package` 的 Id，确定性 GUID 的替换点需要重新定位。
 4. **`build-msi.ps1` 的 `MSI 自检失败：ProductVersion/UpgradeCode/ProductCode`** → 说明 `-d` 宏没传对，
    或 `prepare-wix.ps1` 的替换没落到 `Product` 上；看 `out\Product.wixobj` 对应的 `wix-src\assets\wix\Product.wxs`。
+   **arm64 的自检报 UpgradeCode 是 `{1D00683B-…}`（x86 那个）** → ARM64 分支大小写修正没生效，见上一节。
 5. **`zip 里缺少 pwsh.exe / pwsh.dll / System.Management.Automation.dll`** → 上游换了 Windows 包布局，
    先去 release 页面看文件名是否还叫 `PowerShell-<ver>-win-x64.zip`。
 

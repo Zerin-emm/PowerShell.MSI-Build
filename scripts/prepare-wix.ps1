@@ -34,9 +34,6 @@ function Resolve-FullPath([string]$Path) {
 }
 $OutDir = Resolve-FullPath $OutDir
 
-# 官方 UpgradeCode（x64 正式版）。它必须贯穿所有版本，否则装 8.0.0 不会替换 7.x。
-$ExpectedUpgradeCode = '31ab5147-9a97-4452-8443-d9709f0516e1'
-
 $assets = @(
   'assets/wix/Product.wxs'
   'assets/wix/WixUIBannerBmp.png'
@@ -62,8 +59,19 @@ $wxsPath = Join-Path $OutDir 'assets\wix\Product.wxs'
 $text = Get-Content -Raw -LiteralPath $wxsPath
 
 # 锚点校验：模板换了就停下，别悄悄产出一个身份不对的 MSI。
-if ($text -notmatch ('UpgradeCodeRelease = "' + $ExpectedUpgradeCode + '"')) {
-  throw "Product.wxs@$WixSourceTag 里找不到预期的 UpgradeCodeRelease=$ExpectedUpgradeCode，上游模板已变，需人工确认"
+# 三套架构（x64 / ARM64 / x86）各有一组 UpgradeCode，全部都要在，少一组说明分支被改过。
+$expectedUpgradeCodes = @(
+  '31ab5147-9a97-4452-8443-d9709f0516e1'   # x64 正式
+  '39243d76-adaf-42b1-94fb-16ecf83237c8'   # x64 预览
+  '75c68ab2-09d8-46b8-b697-d829bdd4c94f'   # arm64 正式
+  'f064cf16-97b7-4550-b392-ce0f4a6823a3'   # arm64 预览
+  '1d00683b-0f84-4db8-a64f-2f98ad42fe06'   # x86 正式
+  '86abcfbd-1ccc-4a88-b8b2-0facfde29094'   # x86 预览
+)
+foreach ($code in $expectedUpgradeCodes) {
+  if ($text -notmatch [regex]::Escape($code)) {
+    throw "Product.wxs@$WixSourceTag 里缺少 UpgradeCode $code，上游的架构分支已被改，需人工确认"
+  }
 }
 if ($text -notmatch 'Name="PowerShell \$\(var\.SimpleProductVersion\)-\$\(sys\.BUILDARCH\)"') {
   throw "Product.wxs@$WixSourceTag 的 Product/@Name 形态已变（期望 Name=`"PowerShell `$(var.SimpleProductVersion)-`$(sys.BUILDARCH)`"）"
@@ -76,6 +84,17 @@ $idCount = ([regex]::Matches($text, 'Id="\*"')).Count
 if ($idCount -ne 2) {
   throw "Product.wxs 里 Id=`"*`" 出现 $idCount 次（期望 2：Product 一处、Package 一处），模板已变"
 }
+
+# 官方模板写的是 `= "ARM64"`（大写），那是给官方那套 "Arm Support WiX Toolset" 用的；
+# 官方仓库里的 WiX 3.14.1（我们固定用这个版本）对 -arch arm64 给出的是小写 `arm64`，
+# 字符串比较区分大小写 → 会掉进 x86 分支，从而拿到 x86 的 UpgradeCode。
+# 这里把该分支改成同时接受两种写法，保证 arm64 的 MSI 用官方 arm64 UpgradeCode。
+$armBranch = '<?elseif $(sys.BUILDARCH) = "ARM64"?>'
+$armCount = ([regex]::Matches($text, [regex]::Escape($armBranch))).Count
+if ($armCount -ne 1) {
+  throw "Product.wxs 里 ARM64 分支（$armBranch）出现 $armCount 次（期望 1），上游模板已变"
+}
+$text = $text.Replace($armBranch, '<?elseif $(sys.BUILDARCH) = "ARM64" or $(sys.BUILDARCH) = "arm64"?>')
 
 # 确定性 GUID：SHA-256 前 16 字节，按 RFC 4122 v5 布局打标。
 # 同一 (版本, 架构) 永远得到同一对 GUID；重建是同身份，跨版本是不同身份。

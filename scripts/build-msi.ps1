@@ -21,14 +21,33 @@ param(
   [Parameter(Mandatory)][string]$OutDir,
   # 产物文件名，默认 PowerShell-win-<arch>.msi（固定名，releases/latest/download 才是稳定直链）
   [string]$MsiFileName,
-  # 构建后自检：UpgradeCode 必须与官方一致，否则「装 8.0.0 替换 7.x」的语义就断了
-  [string]$ExpectedUpgradeCode = '31ab5147-9a97-4452-8443-d9709f0516e1',
+  # 构建后自检：UpgradeCode 必须与官方一致，否则「装 8.0.0 替换 7.x」的语义就断了。
+  # 留空则按架构 + 是否预览取官方表（见下方 $OfficialUpgradeCodes）。
+  [string]$ExpectedUpgradeCode,
   # 构建后自检：ProductCode 必须是 prepare-wix.ps1 派生出来的那个
   [string]$ExpectedProductCode
 )
 
 $ErrorActionPreference = 'Stop'
 if (-not $MsiFileName) { $MsiFileName = "PowerShell-win-$Arch.msi" }
+
+# 官方 Product.wxs 里按 sys.BUILDARCH 分叉的三组 UpgradeCode（x64 / ARM64 / 其余=x86）。
+# 主版本升级靠它识别「同一个产品」，所以自检必须对得上，不能只对 x64 一个值。
+$OfficialUpgradeCodes = @{
+  stable = @{
+    x64   = '31ab5147-9a97-4452-8443-d9709f0516e1'
+    x86   = '1d00683b-0f84-4db8-a64f-2f98ad42fe06'
+    arm64 = '75c68ab2-09d8-46b8-b697-d829bdd4c94f'
+  }
+  preview = @{
+    x64   = '39243d76-adaf-42b1-94fb-16ecf83237c8'
+    x86   = '86abcfbd-1ccc-4a88-b8b2-0facfde29094'
+    arm64 = 'f064cf16-97b7-4550-b392-ce0f4a6823a3'
+  }
+}
+$channel = if ($Version -match '-') { 'preview' } else { 'stable' }
+if (-not $ExpectedUpgradeCode) { $ExpectedUpgradeCode = $OfficialUpgradeCodes[$channel][$Arch] }
+if (-not $ExpectedUpgradeCode) { throw "没有 $channel/$Arch 的官方 UpgradeCode，请用 -ExpectedUpgradeCode 显式指定" }
 
 # 相对路径按 PowerShell 当前位置转绝对：candle/light 要走 Push-Location，混用相对路径容易错位。
 function Resolve-FullPath([string]$Path) {

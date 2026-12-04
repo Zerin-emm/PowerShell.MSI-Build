@@ -1,0 +1,196 @@
+name: Build PowerShell MSI
+
+# 官方 PowerShell 从 7.7.0 起不再发布 MSI（assets/wix/Product.wxs 与 msi 打包分支已删除），
+# 所以每次上游发新稳定版，本仓库用官方 zip + 官方 WiX 源重新打出 MSI 并发一个 release。
+# 本仓库不含任何上游源码：MSI 是对官方已发布二进制的重新打包，载荷里的 exe/dll 仍是微软签名原件。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '上游 tag，如 v7.7.0（留空 = 自动取最新稳定版）'
+        required: false
+        type: string
+  schedule:
+    # cron 用 UTC：00:00 UTC = 08:00 Asia/Shanghai，每天早上 8 点检查一次上游。
+    # 没有新版本时 resolve 几秒结束；有新版本才进 build/publish。
+    - cron: '0 0 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-msi
+  cancel-in-progress: true
+
+env:
+  UPSTREAM_REPO: PowerShell/PowerShell
+  # 提供 assets/wix/Product.wxs 的锚点 tag（7.7.0 起上游已删除，必须固定在这里）。详见 UPSTREAM.md。
+  WIX_SOURCE_TAG: v7.6.10
+  WIX_VERSION: '3.14.1'
+  ASSET_NAME: PowerShell-win-x64.msi
+  TZ: Asia/Shanghai
+
+jobs:
+  resolve:
+    name: Resolve upstream tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      version: ${{ steps.pick.outputs.version }}
+      exists: ${{ steps.pick.outputs.exists }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REQUESTED: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -n "${REQUESTED}" ]; then
+            tag="${REQUESTED}"
+          else
+            # 只要正式版、只要 vX.Y.Z：7.7.0-preview.N / -rc.N 全部跳过。
+            # 取版本号最大而不是“最新发布”：7.7.0 之后的 7.6.11 补丁不会把它顶回去。
+            tag="$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=60" \
+              --jq '[.[] | select(.prerelease == false) | select(.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .tag_name] | .[]' \
+              | sort -V | tail -n 1)"
+          fi
+          if [ -z "${tag}" ] || [ "${tag}" = "null" ]; then
+            echo '没有找到可用的上游稳定版 tag' >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          if ! printf '%s' "${version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "tag 必须是 vX.Y.Z，收到：${tag}" >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          # 本仓库已有该版本的 release 就跳过重活（release tag 与上游同名带 v）。
+          if gh release view "v${version}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build Windows MSI
+    needs: resolve
+    if: needs.resolve.outputs.exists == 'false'
+    runs-on: windows-latest
+    env:
+      PFX_BASE64: ${{ secrets.PFX_BASE64 }}
+      PFX_PASSWORD: ${{ secrets.PFX_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # 先拿载荷再派生身份：PackageCode 按载荷内容哈希派生（载荷变了它就该变），
+      # ProductCode 按 (版本, 架构) 派生（产品身份跨重建稳定）。
+      - name: 下载并校验官方 zip
+        id: zip
+        shell: pwsh
+        run: |
+          $ver = '${{ needs.resolve.outputs.version }}'
+          $rel = "https://github.com/${{ env.UPSTREAM_REPO }}/releases/download/v$ver"
+          New-Item -ItemType Directory download -Force | Out-Null
+          $zip = "download/PowerShell-$ver-win-x64.zip"
+          curl.exe -L --fail --retry 3 --retry-delay 5 -o $zip "$rel/PowerShell-$ver-win-x64.zip"
+          if ($LASTEXITCODE -ne 0) { throw "下载官方 zip 失败（curl $LASTEXITCODE）" }
+          Invoke-WebRequest -Uri "$rel/hashes.sha256" -OutFile download/hashes.sha256 -UseBasicParsing
+          $want = (Select-String download/hashes.sha256 -Pattern "PowerShell-$ver-win-x64\.zip").Line.Split()[0]
+          $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($want -ne $got) { throw "sha256 校验失败：期望 $want，实际 $got" }
+          Write-Host "sha256 通过：$got"
+          "path=$zip" >> $env:GITHUB_OUTPUT
+          "sha=$got" >> $env:GITHUB_OUTPUT
+
+      - name: 取回官方 WiX 源并派生确定性 ProductCode / PackageCode
+        shell: pwsh
+        run: |
+          ./scripts/prepare-wix.ps1 `
+            -WixSourceTag '${{ env.WIX_SOURCE_TAG }}' `
+            -Version '${{ needs.resolve.outputs.version }}' `
+            -Arch x64 `
+            -PayloadSha256 '${{ steps.zip.outputs.sha }}' `
+            -OutDir wix-src
+
+      - name: 安装 WiX ${{ env.WIX_VERSION }}
+        id: wix
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'wix'
+          curl.exe -L --fail --retry 3 -o "$env:RUNNER_TEMP/wix.zip" `
+            "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
+          if ($LASTEXITCODE -ne 0) { throw "下载 WiX 失败（curl $LASTEXITCODE）" }
+          Expand-Archive "$env:RUNNER_TEMP/wix.zip" -DestinationPath $dest -Force
+          & "$dest\candle.exe" -? | Select-Object -First 2
+          "wix=$dest" >> $env:GITHUB_OUTPUT
+
+      - name: 生成 MSI
+        shell: pwsh
+        run: |
+          ./scripts/build-msi.ps1 `
+            -Version '${{ needs.resolve.outputs.version }}' `
+            -Arch x64 `
+            -ZipPath '${{ steps.zip.outputs.path }}' `
+            -AssetsRoot wix-src `
+            -WixBin '${{ steps.wix.outputs.wix }}' `
+            -OutDir out `
+            -MsiFileName '${{ env.ASSET_NAME }}' `
+            -ExpectedProductCode $env:PRODUCT_CODE
+
+      - name: 签名（配置了 secrets 才执行）
+        if: env.PFX_BASE64 != ''
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'cert.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_BASE64))
+          & signtool.exe sign /f $pfx /p $env:PFX_PASSWORD /fd sha256 `
+            /tr http://timestamp.digicert.com /td sha256 "out/${{ env.ASSET_NAME }}"
+          if ($LASTEXITCODE -ne 0) { throw "签名失败（signtool $LASTEXITCODE）" }
+          & signtool.exe verify /pa "out/${{ env.ASSET_NAME }}"
+
+      - name: 生成校验文件
+        shell: pwsh
+        run: |
+          $name = '${{ env.ASSET_NAME }}'
+          $hash = (Get-FileHash "out/$name" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Set-Content -LiteralPath "out/$name.sha256" -Encoding ascii
+          Get-Content "out/$name.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: powershell-msi
+          path: |
+            out/${{ env.ASSET_NAME }}
+            out/${{ env.ASSET_NAME }}.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Publish the release
+    needs: [resolve, build]
+    if: needs.resolve.outputs.exists == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: powershell-msi
+          path: out
+
+      - name: 确认产物存在
+        run: |
+          set -euo pipefail
+          ls -l out
+          test -f "out/${{ env.ASSET_NAME }}" || { echo '缺少 MSI' >&2; exit 1; }
+
+      # 正文留空：这个仓库只用来发 MSI。版本信息在 tag 与 release 标题里。
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.resolve.outputs.version }}
+          name: PowerShell ${{ needs.resolve.outputs.version }} (x64 MSI)
+          body: ''
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            out/${{ env.ASSET_NAME }}
+            out/${{ env.ASSET_NAME }}.sha256
